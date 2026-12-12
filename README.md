@@ -147,6 +147,37 @@ Steps:
 4. When filling completes (mode 35), **close the tap**, then **turn the Bath Fill switch OFF** (or use Exit Bath Fill).
 5. After starting, the `water_heater` entity exposes `bathfill_target_temperature` so you can confirm the requested bath fill setpoint.
 
+**Open the hot bath tap promptly.** Turning the switch on only *arms* the heater: it waits (mode 25, flow 0) for the hot bath tap and will not fill until the tap is opened. On some firmware the armed session expires after the device session timer (about 10 minutes) even while HA is polling, and the heater silently returns to idle. While armed:
+- `sensor.<name>_bath_fill_status` shows `waiting_for_tap`, with a `seconds_to_open_tap` attribute.
+- The Bath Fill switch has `phase` (`idle` / `waiting_for_tap` / `filling` / `complete` / `active`) and `seconds_to_open_tap` attributes.
+- The event `rheem_eziset_bathfill_armed` fires once per session with `temp`, `vol`, `seconds_remaining`, `mode` and `host`.
+
+Turning the switch off and back on with the same profile while the heater is still armed or filling keeps the existing session instead of tearing it down and restarting.
+
+Example automation (replace the notify target with your phone):
+
+```yaml
+alias: Bath fill armed - open the hot tap
+triggers:
+  - trigger: event
+    event_type: rheem_eziset_bathfill_armed
+actions:
+  - action: notify.mobile_app_your_phone
+    data:
+      title: Bath fill armed
+      message: >-
+        Bath fill armed at {{ trigger.event.data.temp }}°C / {{ trigger.event.data.vol }} L.
+        Open the HOT bath tap within {{ ((trigger.event.data.seconds_remaining or 600) / 60) | round(0) | int }} min.
+  - action: persistent_notification.create
+    data:
+      title: Bath fill armed
+      message: >-
+        Open the hot bath tap within {{ ((trigger.event.data.seconds_remaining or 600) / 60) | round(0) | int }} min.
+mode: single
+```
+
+Optional **Bath fill keep-alive** (Options, off by default): while armed with no flow and under 120 s left, sends `set.cgi?setBathVol=<same volume>` at most twice per session to refresh the session timer. It is a device write and is unverified on all firmware; it disables itself for the session if the reply does not raise `sTimeout`.
+
 ### Cancel / Exit
 - Turn **OFF** the **Bath Fill** switch, or use **Exit Bath Fill** (momentary switch).
 - Safety: exiting bath fill may allow hot water to resume if a tap is open—close the tap first.

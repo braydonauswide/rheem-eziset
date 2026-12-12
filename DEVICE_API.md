@@ -513,6 +513,25 @@ The `heatingCtrl` parameter appears in all `ctrl.cgi` requests but is always `0`
 10. **If 120s window expires without exit:**
     Session is invalidated. Next `getInfo?sid=` returns `{"reason":"Session invalid!"}`. Sessionless getInfo returns mode=99 with appErrCode=8. See Section 11 for recovery.
 
+### Observed on sw 1.4 / 192.168.12.248, 12 Dec 2026
+
+Captured from the integration's debug log during a bath fill that never flowed (16:51–17:03 ACDT). The rows above are kept as originally captured; where they differ, this heater behaved as below.
+
+| Item | Original capture (above) | Observed 12 Dec 2026 |
+|---|---|---|
+| Start reply `sTimeout` | `300` | `600` (equals the configured `sessionTimer`) |
+| Mode after start | `20` (waiting for tap), then `25` when the tap is detected | Went straight to `25` and held `flow=0.0`, `fillPercent=0.0` for ~10 min with no tap opened |
+| `getInfo.cgi?sid=<sid>` polls in mode 25 | Reset `sTimeout` to 300 | Do **not** reset it: 584 → 570 → 501 → 409 → 298 → 196 over 6 min, monotonic ~1/s across 100+ polls, then the session expired and the heater returned to mode 5 |
+| Idle `sessionTimer` (getInfo) | — | The configured session length (600), not elapsed time |
+
+Consequences for controllers:
+
+- Polling does not keep an armed bath fill alive on this firmware. The user has roughly `sessionTimer` seconds (600 s here) from the start to open the hot bath tap, and nothing on the heater tells them. The integration now fires `rheem_eziset_bathfill_armed` and shows `waiting_for_tap` with `seconds_to_open_tap`.
+- Device data cannot tell "armed, tap not opened" apart from "tap opened but nothing delivered" while mode is 25 with flow 0.
+- Mode 20 is not unique to bath fill: it is also the post-heat cooldown after conventional tap use (15 → 20 → 5). Treat mode 20 as bath fill only with `bathfillCtrl=1` or an owned bath fill session. Mode 15 is never bath fill.
+- The integration's `setSessionTimer` pre-step before a start only runs when `sessionTimer < 500`; it is dormant on this heater (sessionTimer 600).
+- Whether `set.cgi?sid=<sid>&setBathVol=<same>` resets `sTimeout` in mode 25 on this firmware is unverified. The integration's keep-alive that relies on it ships disabled (option `bathfill_keepalive`).
+
 ### Cancel/abort during modes 20/25/30
 
 To cancel before completion:
@@ -538,6 +557,8 @@ If the tap is open when cancel is sent (flow > 0), the device enters mode=99 wit
 | `30` (bath fill — active fill) | **Frozen at exactly 300** — never ticks down during active water flow |
 | `35` (bath fill — complete) | **Resets to exactly 120** when mode=35 is first entered, then counts down ~1/sec |
 | `99` (error) | `0` (session already invalidated) |
+
+> **Observed 12 Dec 2026 (sw 1.4, 192.168.12.248):** in mode `25` with flow 0, `getInfo.cgi?sid=` polls did **not** reset `sTimeout`; it counted down from 600 to 0 and the session expired. See "Observed on sw 1.4" in Section 8. The table rows above are the original capture.
 
 ### Implications
 

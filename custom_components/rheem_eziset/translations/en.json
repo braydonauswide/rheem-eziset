@@ -27,6 +27,7 @@
         "description": "Configure scan interval and bath fill presets. Warning: Read the documentation before changing these values.",
         "data": {
           "scan_interval": "Sensor scan interval in seconds (Default: 5)",
+          "bathfill_keepalive": "Bath fill keep-alive: refresh an armed bath fill (waiting for the tap) before it expires (sends a device write; off by default)",
           "bathfill_preset_1_enabled": "Enable Preset 1",
           "bathfill_preset_1_name": "Preset 1 name",
           "bathfill_preset_1_temp": "Preset 1 bath temperature",
@@ -59,6 +60,20 @@
       "preset_missing_values": "Enabled presets must have a temperature and volume (set them above 0).",
       "duplicate_presets": "Enabled presets must have unique temperature/volume pairs.",
       "unknown": "Unexpected error while saving options. Please try again and check logs."
+    }
+  },
+  "entity": {
+    "sensor": {
+      "bath_fill_status": {
+        "state": {
+          "idle": "Idle",
+          "session_busy": "Session busy",
+          "active": "Active",
+          "waiting_for_tap": "Waiting for hot bath tap",
+          "filling": "Filling",
+          "complete_waiting_for_exit": "Complete (waiting for exit)"
+        }
+      }
     }
   }
 }

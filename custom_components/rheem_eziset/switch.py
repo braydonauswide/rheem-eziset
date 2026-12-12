@@ -222,6 +222,13 @@ class BathFillSwitch(RheemEziSETEntity, SwitchEntity):
         api = self.coordinator.api
         return bool(api._bathfill_engaged(data))
 
+    @property
+    def extra_state_attributes(self) -> dict:
+        """Expose bath fill phase so 'On' can be told apart from 'armed, open the hot bath tap'."""
+        data = self.coordinator.data or {}
+        phase, seconds = self.coordinator.api.bathfill_phase(data)
+        return {"phase": phase, "seconds_to_open_tap": seconds}
+
     async def async_turn_on(self, **kwargs):
         """Start bath fill using selected profile."""
         temp, vol = self._current_profile()

@@ -20,13 +20,23 @@ from homeassistant.exceptions import ConditionErrorMessage, HomeAssistantError
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.storage import Store
 
-from .const import BATHFILL_MODES, DOMAIN, LOGGER
+from .const import (
+    BATHFILL_ONLY_MODES,
+    BATHFILL_WAITING_MODES,
+    DOMAIN,
+    EVENT_BATHFILL_ARMED,
+    LOGGER,
+)
 from .util import is_one, to_float, to_int
 from .manifest import manifest_version
 
 DEBUG_LOG_PATH = "/config/custom_components/rheem_eziset/debug.log"
 DEBUG_SESSION_ID = "debug-session"
 DEBUG_RUN_ID = "pre-fix"
+# NDJSON agent instrumentation. Off by default: the old writer re-read and re-parsed the whole
+# (40+ MB) file on every request, which starved the HA event loop and caused getInfo timeouts.
+DEBUG_AGENT_LOG = False
+DEBUG_LOG_MAX_BYTES = 5 * 1024 * 1024  # rotate to .1 above this size
 
 # Session ID persistence
 STORAGE_KEY = f"{DOMAIN}_session"
@@ -35,6 +45,8 @@ STORAGE_VERSION = 1
 
 def _agent_log(hypothesis: str, location: str, message: str, data: dict[str, Any]) -> None:
     """Write NDJSON debug instrumentation into a file under custom_components (off the event loop)."""
+    if not DEBUG_AGENT_LOG:
+        return
 
     def _write() -> None:
         payload = {
@@ -48,23 +60,13 @@ def _agent_log(hypothesis: str, location: str, message: str, data: dict[str, Any
             "data": data,
             "timestamp": int(time.time() * 1000),
         }
+        # Size-based rotation only (never read/parse the file on the hot path).
+        with contextlib.suppress(Exception):
+            path = Path(DEBUG_LOG_PATH)
+            if path.exists() and path.stat().st_size > DEBUG_LOG_MAX_BYTES:
+                path.replace(path.with_name(path.name + ".1"))
         with open(DEBUG_LOG_PATH, "a", encoding="utf-8") as f:
             f.write(json.dumps(payload) + "\n")
-        cutoff_ms = int((time.time() - 24 * 3600) * 1000)
-        try:
-            lines = Path(DEBUG_LOG_PATH).read_text(encoding="utf-8").splitlines()
-            kept: list[str] = []
-            for line in lines:
-                try:
-                    obj = json.loads(line)
-                    if obj.get("timestamp", 0) >= cutoff_ms:
-                        kept.append(line)
-                except Exception:
-                    kept.append(line)
-            if len(kept) != len(lines):
-                Path(DEBUG_LOG_PATH).write_text("\n".join(kept) + ("\n" if kept else ""), encoding="utf-8")
-        except Exception:
-            pass
 
     try:
         loop = asyncio.get_running_loop()
@@ -147,11 +149,20 @@ class RheemEziSETApi:
         self._pending_write_deadlines: dict[str, float] = {}
         self._drain_lock = asyncio.Lock()
         self._drain_task: asyncio.Task | None = None
+        self._executing_op: str | None = None  # queued op currently being executed by the drain
         self._post_write_callback: Callable[[str], Awaitable[None]] | None = None
         self._last_release_attempt: float = 0.0
         self._completion_latched: bool = False
         self._bathfill_latched: bool = False
         self._bathfill_accepted: bool = False
+        # Armed-state visibility: one event per accepted session while waiting for the tap.
+        self._bathfill_armed_notified: bool = False
+        # Keep-alive (opt-in, option `bathfill_keepalive`): on this firmware getInfo?sid polls do
+        # NOT reset sTimeout while armed (mode 25), so the armed window is ~sessionTimer seconds.
+        self.bathfill_keepalive_enabled: bool = False
+        self.bathfill_keepalive_max: int = 2
+        self._bathfill_keepalive_count: int = 0
+        self._bathfill_keepalive_disabled: bool = False
         # When True, treat completion markers (state==3 / mode==35) as cleared until the next bath fill start.
         # Some devices keep reporting "Bath Fill Complete" for a long time after exit.
         self._ignore_completion_state: bool = False
@@ -290,6 +301,8 @@ class RheemEziSETApi:
 
     def _log_action(self, action: str, stage: str, *, control_seq_id: str | None = None, extra: dict[str, Any] | None = None) -> None:
         """Emit an action log with snapshot + extras."""
+        if not DEBUG_AGENT_LOG:
+            return
         payload = {
             "action": action,
             "stage": stage,
@@ -652,7 +665,11 @@ class RheemEziSETApi:
                     payload_summary = self._payload_summary(selected_payload)
                     self._queue_log("start", selected_op, extra={"payload": payload_summary})
                     try:
-                        await self._execute_pending_op(selected_op, selected_payload)
+                        self._executing_op = selected_op
+                        try:
+                            await self._execute_pending_op(selected_op, selected_payload)
+                        finally:
+                            self._executing_op = None
                         self._pending_writes.pop(selected_op, None)
                         self._queue_log("ok", selected_op, extra={"payload": payload_summary})
                         if self._post_write_callback:
@@ -1295,7 +1312,7 @@ class RheemEziSETApi:
             # Only clear latches if there's no pending start and no active session
             # This preserves latches during the startup window until device enters bath fill mode
             if not bathfill_start_pending and not has_bathfill_session:
-                if mode_val not in BATHFILL_MODES and flow_val in (0, None):
+                if not self._is_bathfill_mode(merged) and flow_val in (0, None):
                     merged["fillPercent"] = 0.0
                     self._completion_latched = False
                     self._bathfill_latched = False
@@ -1313,8 +1330,81 @@ class RheemEziSETApi:
             self._last_fill_percent = None
             self._last_fill_percent_timestamp = 0.0
 
+        self._maybe_notify_bathfill_armed(merged)
+        await self._maybe_bathfill_keepalive(merged)
+
         self._schedule_drain()
         return self._with_transient_fields(merged)
+
+    def _maybe_notify_bathfill_armed(self, data: Mapping[str, Any]) -> None:
+        """Fire one event per accepted session once the heater is armed and waiting for the tap.
+
+        The heater only fills once the hot bath tap is opened, and the armed session expires when
+        sTimeout reaches 0 (polling does not reset it on this firmware). HomeKit just shows the
+        switch as On, so automations use this event to tell the user to open the tap.
+        """
+        if self._bathfill_armed_notified or not self._bathfill_accepted:
+            return
+        if not self._bathfill_waiting_for_tap(data):
+            return
+        self._bathfill_armed_notified = True
+        event_data = {
+            "temp": self._bathfill_target_temp or to_int(data.get("reqbathtemp")) or to_int(data.get("bathtemp")),
+            "vol": self._bathfill_target_vol or to_int(data.get("reqbathvol")) or to_int(data.get("bathvol")),
+            "seconds_remaining": to_int(data.get("sTimeout")),
+            "mode": to_int(data.get("mode")),
+            "host": self.host,
+        }
+        LOGGER.info("%s - Bath fill armed, waiting for hot bath tap: %s", DOMAIN, event_data)
+        with contextlib.suppress(Exception):
+            self.hass.bus.async_fire(EVENT_BATHFILL_ARMED, event_data)
+
+    async def _maybe_bathfill_keepalive(self, data: Mapping[str, Any]) -> None:
+        """Opt-in: refresh the armed bath fill session before it expires (device write).
+
+        Disabled unless the `bathfill_keepalive` option is on. Sends at most
+        `bathfill_keepalive_max` set.cgi?setBathVol=<same vol> per session, only while armed
+        (mode 20/25, flow 0, bathfillCtrl==1) on our own session with sTimeout < 120.
+        If the reply does not raise sTimeout, keep-alive is disabled for the session.
+        """
+        if not self.bathfill_keepalive_enabled or self._bathfill_keepalive_disabled:
+            return
+        if self._bathfill_keepalive_count >= max(0, int(self.bathfill_keepalive_max)):
+            return
+        if not self._bathfill_accepted or not self._owned_sid or self._write_lock.locked():
+            return
+        if self._pending_writes:
+            return
+        if not self._bathfill_waiting_for_tap(data):
+            return
+        sid_val = to_int(data.get("sid"))
+        if sid_val not in (None, 0, self._owned_sid):
+            return
+        s_timeout = to_int(data.get("sTimeout"))
+        if s_timeout is None or s_timeout <= 0 or s_timeout >= 120:
+            return
+        vol = self._bathfill_target_vol or to_int(data.get("reqbathvol"))
+        if not vol:
+            return
+        self._bathfill_keepalive_count += 1
+        try:
+            async with self._write_lock:
+                resp = await self._enqueue_request(
+                    f"set.cgi?sid={self._owned_sid}&setBathVol={vol}",
+                    control_seq_id="bathfill_keepalive",
+                )
+        except Exception as err:  # pylint: disable=broad-except
+            self._bathfill_keepalive_disabled = True
+            LOGGER.warning("%s - Bath fill keep-alive failed (%s); disabled for this session", DOMAIN, type(err).__name__)
+            return
+        after = to_int(resp.get("sTimeout")) if isinstance(resp, Mapping) else None
+        LOGGER.info(
+            "%s - keepalive_sent sid=%s vol=%s sTimeout before=%s after=%s (%d/%d)",
+            DOMAIN, self._owned_sid, vol, s_timeout, after, self._bathfill_keepalive_count, self.bathfill_keepalive_max,
+        )
+        if after is None or after <= s_timeout:
+            self._bathfill_keepalive_disabled = True
+            LOGGER.warning("%s - Bath fill keep-alive did not raise sTimeout; disabled for this session", DOMAIN)
 
     async def async_get_info_only(self) -> dict[str, Any]:
         """Fetch only getInfo (sid-aware) and merge with cached params/version without refetching them."""
@@ -1516,11 +1606,51 @@ class RheemEziSETApi:
     # ---------------------------------------------------------
     # Public control APIs (existing features)
     # ---------------------------------------------------------
-    def _bathfill_active(self, data: Mapping[str, Any] | None = None) -> bool:
+    def _is_bathfill_mode(self, data: Mapping[str, Any] | None = None) -> bool:
+        """Return True when the device mode itself indicates bath fill.
+
+        25/30/35 are bath fill only. Mode 20 doubles as the post-heat cooldown after ordinary
+        hot-tap use (mode 15 -> 20 -> 5), so it only counts when bathfillCtrl==1 or we hold an
+        accepted/latched bath fill session. Mode 15 is conventional tap use, never bath fill.
+        """
         data = data or self._last_info or {}
         mode_val = to_int(data.get("mode"))
-        bathfill_ctrl = data.get("bathfillCtrl")
-        return bool((mode_val in BATHFILL_MODES) or is_one(bathfill_ctrl))
+        if mode_val in BATHFILL_ONLY_MODES:
+            return True
+        if mode_val == 20:
+            return bool(is_one(data.get("bathfillCtrl")) or self._bathfill_latched or self._bathfill_accepted)
+        return False
+
+    def _bathfill_active(self, data: Mapping[str, Any] | None = None) -> bool:
+        data = data or self._last_info or {}
+        return bool(self._is_bathfill_mode(data) or is_one(data.get("bathfillCtrl")))
+
+    def _bathfill_waiting_for_tap(self, data: Mapping[str, Any] | None = None) -> bool:
+        """Return True when bath fill is armed (accepted) but no water is flowing yet."""
+        data = data or self._last_info or {}
+        mode_val = to_int(data.get("mode"))
+        flow_val = to_float(data.get("flow"))
+        return bool(
+            mode_val in BATHFILL_WAITING_MODES
+            and flow_val in (0, None)
+            and is_one(data.get("bathfillCtrl"))
+        )
+
+    def bathfill_phase(self, data: Mapping[str, Any] | None = None) -> tuple[str, int | None]:
+        """Return (phase, seconds_to_open_tap) for UI: idle/waiting_for_tap/filling/complete/active."""
+        data = data or self._last_info or {}
+        if not self._bathfill_engaged(data):
+            return "idle", None
+        mode_val = to_int(data.get("mode"))
+        state_val = to_int(data.get("state"))
+        flow_val = to_float(data.get("flow"))
+        if mode_val == 35 or state_val == 3:
+            return "complete", None
+        if flow_val not in (0, None):
+            return "filling", None
+        if self._bathfill_waiting_for_tap(data):
+            return "waiting_for_tap", to_int(data.get("sTimeout"))
+        return "active", None
 
     def _bathfill_engaged(self, data: Mapping[str, Any] | None = None) -> bool:
         """Return True when bath fill should be considered engaged (including completion until exit)."""
@@ -1535,7 +1665,7 @@ class RheemEziSETApi:
             return False
         mode_val = to_int(data.get("mode"))
         state_val = to_int(data.get("state"))
-        return bool(mode_val == 35 or (state_val == 3 and mode_val in BATHFILL_MODES))
+        return bool(mode_val == 35 or (state_val == 3 and self._is_bathfill_mode(data)))
 
     async def async_set_temp(
         self,
@@ -1914,6 +2044,30 @@ class RheemEziSETApi:
                 message=f"{DOMAIN} - Requested bath volume {vol} is above device maximum {bathvol_max}",
             )
 
+        if "bathfill_cancel" in self._pending_writes:
+            # A HomeKit off->on bounce queues a cancel then a start. If the cancel has not run yet
+            # and the device is still armed/filling with the same profile, drop the cancel instead
+            # of tearing the session down and rebuilding it. Never coalesce at mode 35/99: the exit
+            # must run first (completion must be acknowledged before a new start).
+            info = self._last_info or {}
+            mode_val = to_int(info.get("mode"))
+            same_profile = (
+                to_int(info.get("reqbathtemp")) == temp and to_int(info.get("reqbathvol")) == vol
+            )
+            cancel_executing = self._executing_op == "bathfill_cancel"
+            if (
+                not cancel_executing
+                and mode_val in (20, 25, 30)
+                and is_one(info.get("bathfillCtrl"))
+                and same_profile
+            ):
+                self._pending_writes.pop("bathfill_cancel", None)
+                self._pending_write_deadlines.pop("bathfill_cancel", None)
+                self._queue_log("start_cancels_cancel", "bathfill_start", extra={"mode": mode_val, "temp": temp, "vol": vol})
+                LOGGER.info("%s - Bath fill off/on bounce: pending cancel dropped, session kept (mode=%s)", DOMAIN, mode_val)
+                return None
+            self._queue_log("start_after_cancel", "bathfill_start", extra={"mode": mode_val, "temp": temp, "vol": vol})
+
         self._enqueue_write(
             "bathfill_start",
             {
@@ -2093,6 +2247,9 @@ class RheemEziSETApi:
             self._completion_latched = False
             self._ignore_completion_state = False
             self._bathfill_accepted = False
+            self._bathfill_armed_notified = False
+            self._bathfill_keepalive_count = 0
+            self._bathfill_keepalive_disabled = False
             self._prev_temp_for_bathfill = to_int(data.get("temp"))
             self._pending_restore_temp = self._prev_temp_for_bathfill
 
@@ -2475,7 +2632,7 @@ class RheemEziSETApi:
             # Treat missing bathfillCtrl as unknown only if device is still actively in bath fill mode.
             # Do NOT retry on state=3 alone -- state=3 ("Bath Fill Complete") persists indefinitely
             # after the device exits bath fill (mode=99, appErrCode=10) and would cause infinite retries.
-            if safe_bathfill_ctrl is None and safe_mode in BATHFILL_MODES:
+            if safe_bathfill_ctrl is None and self._is_bathfill_mode(safe_info):
                 LOGGER.warning(
                     "%s - Exit confirmation missing bathfillCtrl while device is still in bath fill mode (mode=%s, state=%s); will retry",
                     DOMAIN,
@@ -2493,7 +2650,7 @@ class RheemEziSETApi:
             # Exit is successful if bathfillCtrl is not 1, or device not in bath fill/completion.
             if exit_confirmed_in_poll:
                 LOGGER.info("%s - Bath fill exit confirmed: bathfillCtrl=%s, mode=%s, state=%s", DOMAIN, safe_bathfill_ctrl, safe_mode, safe_state)
-            elif safe_mode not in BATHFILL_MODES and safe_state != 3:
+            elif not self._is_bathfill_mode(safe_info) and safe_state != 3:
                 LOGGER.info("%s - Bath fill exit confirmed: device not in bath fill mode (mode=%s, state=%s)", DOMAIN, safe_mode, safe_state)
             else:
                 LOGGER.warning("%s - Bath fill still active after cancel: bathfillCtrl=%s, mode=%s, state=%s", DOMAIN, safe_bathfill_ctrl, safe_mode, safe_state)

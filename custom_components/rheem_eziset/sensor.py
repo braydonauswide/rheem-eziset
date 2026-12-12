@@ -9,8 +9,8 @@ from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers import entity_registry as er
 from homeassistant.const import UnitOfTime, UnitOfVolume, STATE_UNAVAILABLE, UnitOfTemperature, PERCENTAGE
 
-from .const import BATHFILL_MODES, ICON_NAME, ICON_RAW, ICON_TAPON, ICON_TAPOFF, ICON_TIMER, ICON_TEMP, ICON_WATERHEATER, CONST_MODE_MAP, CONST_STATUS_MAP, DOMAIN, LOGGER
-from .util import is_one, to_float, to_int
+from .const import ICON_NAME, ICON_RAW, ICON_TAPON, ICON_TAPOFF, ICON_TIMER, ICON_TEMP, ICON_WATERHEATER, CONST_MODE_MAP, CONST_STATUS_MAP, DOMAIN, LOGGER
+from .util import to_float, to_int
 from .coordinator import RheemEziSETDataUpdateCoordinator
 from .entity import RheemEziSETEntity
 
@@ -248,6 +248,7 @@ class BathFillStatusSensor(RheemEziSETEntity, SensorEntity):
 
     _attr_has_entity_name = True
     _attr_name = "Bath Fill Status"
+    _attr_translation_key = "bath_fill_status"
 
     def __init__(self, coordinator: RheemEziSETDataUpdateCoordinator, entry: ConfigEntry) -> None:
         """Initialize the bath fill status sensor."""
@@ -269,11 +270,20 @@ class BathFillStatusSensor(RheemEziSETEntity, SensorEntity):
                 return "complete_waiting_for_exit"
             if flow_val not in (0, None):
                 return "filling"
+            if api._bathfill_waiting_for_tap(data):
+                return "waiting_for_tap"
             return "active"
         # not active
         if s_timeout not in (0, None):
             return "session_busy"
         return "idle"
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Expose seconds left to open the hot bath tap while armed (None otherwise)."""
+        data = self.coordinator.data or {}
+        phase, seconds = self.coordinator.api.bathfill_phase(data)
+        return {"phase": phase, "seconds_to_open_tap": seconds}
 
 
 class QueuedChangeSensor(RheemEziSETEntity, SensorEntity):
@@ -303,7 +313,7 @@ class QueuedChangeSensor(RheemEziSETEntity, SensorEntity):
             flow_val = to_float(info.get("flow"))
             mode_val = to_int(info.get("mode"))
             s_timeout = to_int(info.get("sTimeout"))
-            bathfill = bool((to_int(info.get("mode")) in BATHFILL_MODES) or is_one(info.get("bathfillCtrl")))
+            bathfill = bool(api._bathfill_active(info))
             reason_parts = []
             if s_timeout not in (0, None):
                 reason_parts.append("sTimeout")
@@ -321,7 +331,7 @@ class QueuedChangeSensor(RheemEziSETEntity, SensorEntity):
             flow_val = to_float(info.get("flow"))
             mode_val = to_int(info.get("mode"))
             s_timeout = to_int(info.get("sTimeout"))
-            bathfill = bool((to_int(info.get("mode")) in BATHFILL_MODES) or is_one(info.get("bathfillCtrl")))
+            bathfill = bool(api._bathfill_active(info))
             reason_parts = []
             if bathfill:
                 reason_parts.append("bathfill_already_active")
@@ -357,7 +367,6 @@ class BathFillProgressSensor(RheemEziSETEntity, SensorEntity):
     _attr_has_entity_name = True
     _attr_name = "Bath Fill Progress"
     _attr_native_unit_of_measurement = PERCENTAGE
-    _attr_device_class = SensorDeviceClass.HUMIDITY
     _attr_state_class = SensorStateClass.MEASUREMENT
     _attr_suggested_display_precision = 0
 

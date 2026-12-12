@@ -21,7 +21,9 @@ from homeassistant.util import slugify
 
 from .api import RheemEziSETApi
 from .const import (
+    CONF_BATHFILL_KEEPALIVE,
     CONF_SCAN_INTERVAL,
+    DEFAULT_BATHFILL_KEEPALIVE,
     DEFAULT_BATHFILL_PRESETS,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
@@ -602,6 +604,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     host = entry.data.get(CONF_HOST)
     api = RheemEziSETApi(hass=hass, host=host)
     api._config_entry = entry  # Store reference for session persistence
+    api.bathfill_keepalive_enabled = bool(entry.options.get(CONF_BATHFILL_KEEPALIVE, DEFAULT_BATHFILL_KEEPALIVE))
     # Restore session ID from storage if available
     try:
         await api._restore_session_id(entry)

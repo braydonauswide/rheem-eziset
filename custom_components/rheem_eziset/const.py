@@ -10,7 +10,7 @@ NAME = "Rheem EziSET Water Heater"
 IDPREFIX = "rheem_water_heater_"
 DOMAIN = "rheem_eziset"
 MANUFACTURER = "Rheem"
-VERSION = "2.0.8"  # Note: Use manifest_version() from manifest.py for runtime version
+VERSION = "2.0.9"  # Note: Use manifest_version() from manifest.py for runtime version
 PLATFORMS: list[Platform] = [
     Platform.SENSOR,
     Platform.BINARY_SENSOR,
@@ -33,8 +33,22 @@ DEFAULT_BATHFILL_PRESETS: dict[int, dict[str, object]] = {
     2: {"enabled": True, "name": "Adults", "temp": 43, "vol": 140},
 }
 
-# Bath fill modes: device reports these when bath fill is active (15 = heating/delivering; 20/25/30 = filling; 35 = complete).
-BATHFILL_MODES = (15, 20, 25, 30, 35)
+# Bath fill modes: 20 = waiting for tap, 25 = armed/heating, 30 = flowing, 35 = complete.
+# Mode 15 is ordinary hot-tap use (conventional mode) and is NOT bath fill. Mode 20 is also the
+# post-heat cooldown after mode 15, so it only counts as bath fill with bathfillCtrl==1 or an
+# owned bath fill session (see RheemEziSETApi._is_bathfill_mode).
+BATHFILL_MODES = (20, 25, 30, 35)
+# Modes that are unambiguously bath fill on their own.
+BATHFILL_ONLY_MODES = (25, 30, 35)
+# Modes in which the heater is armed and waiting for the hot bath tap to be opened.
+BATHFILL_WAITING_MODES = (20, 25)
+
+# Options
+CONF_BATHFILL_KEEPALIVE = "bathfill_keepalive"
+DEFAULT_BATHFILL_KEEPALIVE = False
+
+# Events
+EVENT_BATHFILL_ARMED = "rheem_eziset_bathfill_armed"
 
 # Mode Dictionary
 CONST_MODE_MAP = {

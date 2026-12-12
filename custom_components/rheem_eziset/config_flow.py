@@ -12,7 +12,16 @@ from homeassistant import config_entries
 from homeassistant.core import callback
 from homeassistant.const import CONF_HOST
 
-from .const import CONF_SCAN_INTERVAL, DEFAULT_BATHFILL_PRESETS, DEFAULT_SCAN_INTERVAL, DOMAIN, LOGGER, PRESET_SLOTS
+from .const import (
+    CONF_BATHFILL_KEEPALIVE,
+    CONF_SCAN_INTERVAL,
+    DEFAULT_BATHFILL_KEEPALIVE,
+    DEFAULT_BATHFILL_PRESETS,
+    DEFAULT_SCAN_INTERVAL,
+    DOMAIN,
+    LOGGER,
+    PRESET_SLOTS,
+)
 from .api import RheemEziSETApi
 from .util import is_one, to_int
 from .manifest import manifest_version
@@ -263,6 +272,12 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
                     },
                     default=max(2, int(to_int(existing.get(CONF_SCAN_INTERVAL)) or DEFAULT_SCAN_INTERVAL)),
                 ): vol.All(vol.Coerce(int), vol.Range(min=2)),
+                # Opt-in device write: refresh an armed (waiting-for-tap) bath fill session before
+                # it expires. Off by default until verified on this firmware.
+                vol.Optional(
+                    CONF_BATHFILL_KEEPALIVE,
+                    default=bool(existing.get(CONF_BATHFILL_KEEPALIVE, DEFAULT_BATHFILL_KEEPALIVE)),
+                ): bool,
             }
 
             for idx in range(1, PRESET_SLOTS + 1):
