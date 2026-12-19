@@ -12,7 +12,8 @@ from pathlib import Path
 from collections.abc import Mapping, Awaitable, Callable
 from typing import Any
 
-from aiohttp import ClientError, ClientConnectorError, ClientTimeout
+import aiohttp
+from aiohttp import ClientError, ClientConnectorError, ClientTimeout, ServerTimeoutError
 from homeassistant.components.number import NumberEntity
 from homeassistant.components.water_heater import WaterHeaterEntity
 from homeassistant.config_entries import ConfigEntry
@@ -41,6 +42,13 @@ DEBUG_LOG_MAX_BYTES = 5 * 1024 * 1024  # rotate to .1 above this size
 # Session ID persistence
 STORAGE_KEY = f"{DOMAIN}_session"
 STORAGE_VERSION = 1
+
+# aiohttp >= 3.10 raises ConnectionTimeoutError for connect-phase timeouts and
+# SocketTimeoutError for read-phase (sock_read) timeouts, both ServerTimeoutError subclasses.
+# Older aiohttp (e.g. 3.8) raises a bare ServerTimeoutError("Connection timeout to host ...")
+# for the connect phase, so the message is the fallback discriminator (2.0.12).
+_AIOHTTP_CONNECTION_TIMEOUT_ERROR: type[BaseException] | None = getattr(aiohttp, "ConnectionTimeoutError", None)
+_AIOHTTP_SOCKET_TIMEOUT_ERROR: type[BaseException] | None = getattr(aiohttp, "SocketTimeoutError", None)
 
 
 def _agent_log(hypothesis: str, location: str, message: str, data: dict[str, Any]) -> None:
@@ -81,7 +89,9 @@ class RheemEziSETApi:
     """Define the Rheem EziSET API (async, rate limited)."""
 
     MIN_REQUEST_GAP = 1.5  # seconds (between request start times)
-    REQUEST_TIMEOUT = ClientTimeout(total=25.0)
+    # sock_connect bounds the TCP connect phase so a SYN black-hole (device module hung, no
+    # SYN-ACK) raises a connect-phase timeout after 5 s instead of eating the 25 s total (2.0.12).
+    REQUEST_TIMEOUT = ClientTimeout(total=25.0, sock_connect=5.0)
     LOCKOUT_CONSEC_FAILURES = 3
     COOLDOWN_SCHEDULE_S = [10, 30, 60, 180]
     # Upper bound for a lockout re-armed by a failed post-lockout health check (2.0.10).
@@ -875,6 +885,9 @@ class RheemEziSETApi:
             )
             try:
                 async with session.get(url, timeout=self.REQUEST_TIMEOUT) as resp:
+                    # Any HTTP response (even 5xx / unparseable body) proves the device is
+                    # reachable, so the consecutive-timeout streak ends here (2.0.12).
+                    self._consecutive_timeouts = 0
                     if resp.status != 200:
                         raise HomeAssistantError(f"{DOMAIN} - HTTP {resp.status} for {path}")
                     text = await resp.text()
@@ -911,12 +924,17 @@ class RheemEziSETApi:
                 # Distinguish connection errors from device errors
                 is_connection_error = isinstance(err, ClientConnectorError)
                 is_timeout = isinstance(err, asyncio.TimeoutError)
+                # A connect-phase timeout (no SYN-ACK) means the device is off the network:
+                # treat it as unreachable immediately (2.0.12).
+                is_connect_timeout = is_timeout and self._is_connect_timeout(err)
                 if is_timeout:
                     self._consecutive_timeouts += 1
-                # Repeated timeouts with no success in between (or a timed-out post-lockout
+                # Repeated timeouts with no response in between (or a timed-out post-lockout
                 # health probe) mean the device is off the network, not overloaded (2.0.11).
                 timeout_unreachable = is_timeout and (
-                    self._consecutive_timeouts >= self.CONSECUTIVE_TIMEOUTS_UNREACHABLE or op_id == "health-check"
+                    is_connect_timeout
+                    or self._consecutive_timeouts >= self.CONSECUTIVE_TIMEOUTS_UNREACHABLE
+                    or op_id == "health-check"
                 )
 
                 if is_connection_error or timeout_unreachable:
@@ -931,7 +949,9 @@ class RheemEziSETApi:
                     LOGGER.warning(
                         "%s - %s; backing off for %.1fs",
                         DOMAIN,
-                        f"{self._consecutive_timeouts} consecutive timeouts (device unreachable)"
+                        "Connect timeout (device unreachable)"
+                        if is_connect_timeout
+                        else f"{self._consecutive_timeouts} consecutive timeouts (device unreachable)"
                         if timeout_unreachable
                         else "Connection error (network issue)",
                         conn_backoff,
@@ -958,7 +978,12 @@ class RheemEziSETApi:
                         # Also set a short cooldown to avoid immediate requeue of another control.
                         self._control_cooldown_until = max(self._control_cooldown_until, self._control_backoff_until)
                         self._next_request_at = max(self._next_request_at, self._control_backoff_until)
-                LOGGER.error("%s - HTTP/parse error for %s (%s): %s", DOMAIN, url, type(err).__name__, err)
+                if timeout_unreachable:
+                    # Offline: the backoff WARNING above already reports it; keep the per-request
+                    # detail at DEBUG so a hung module does not flood the log with ERRORs (2.0.12).
+                    LOGGER.debug("%s - HTTP/parse error for %s (%s): %s", DOMAIN, url, type(err).__name__, err)
+                else:
+                    LOGGER.error("%s - HTTP/parse error for %s (%s): %s", DOMAIN, url, type(err).__name__, err)
                 # region agent log
                 _agent_log(
                     hypothesis="H1-rate-limit-or-network",
@@ -1085,6 +1110,35 @@ class RheemEziSETApi:
                 return True
             cur = cur.__cause__ or cur.__context__
         return False
+
+    @staticmethod
+    def _is_connect_timeout(err: BaseException | None) -> bool:
+        """Return True if err is an aiohttp connect-phase timeout (no TCP connection made).
+
+        aiohttp >= 3.10: ConnectionTimeoutError (vs SocketTimeoutError for the read phase).
+        Older aiohttp: ServerTimeoutError whose message starts "Connection timeout".
+        A plain asyncio/total TimeoutError is ambiguous (could be read phase) and returns False.
+        """
+        if err is None:
+            return False
+        if _AIOHTTP_CONNECTION_TIMEOUT_ERROR is not None and isinstance(err, _AIOHTTP_CONNECTION_TIMEOUT_ERROR):
+            return True
+        if _AIOHTTP_SOCKET_TIMEOUT_ERROR is not None and isinstance(err, _AIOHTTP_SOCKET_TIMEOUT_ERROR):
+            return False
+        return isinstance(err, ServerTimeoutError) and str(err).lower().startswith("connection timeout")
+
+    def _raise_if_unreachable(self, action: str) -> None:
+        """Fail a control action fast while the connection backoff (device unreachable) is active.
+
+        Mirrors async_get_data's early unreachable branch (2.0.12). Not used by the bath-fill
+        cancel / exit / restore safety path, which must always be attempted.
+        """
+        now = time.monotonic()
+        if self._connection_backoff_until and self._connection_backoff_until > now:
+            raise HomeAssistantError(
+                f"{DOMAIN} - Device unreachable; {action} not sent "
+                f"(connection backoff for {self._connection_backoff_until - now:.0f}s more)"
+            )
 
     @staticmethod
     def _is_timeout_error(err: BaseException | None) -> bool:
@@ -1772,6 +1826,13 @@ class RheemEziSETApi:
         entity_id: str | None = None,
     ) -> None:
         """Set temperature (queued, direction-aware)."""
+        if not allow_bathfill_override:
+            try:
+                self._raise_if_unreachable("temperature change")
+            except HomeAssistantError:
+                if water_heater:
+                    water_heater.rheem_target_temperature = None
+                raise
         info = self._last_info or {}
         if water_heater:
             mintemp = to_int(water_heater.min_temp)
@@ -1888,6 +1949,8 @@ class RheemEziSETApi:
         direction: str | None = None,
     ) -> None:
         """Execute set_temp (assumes validation already done)."""
+        if not allow_bathfill_override:
+            self._raise_if_unreachable("temperature change")
         action_ctx = {"origin": origin or ("system" if allow_bathfill_override else "user"), "entity_id": entity_id, "temp": temp}
         start_time = time.monotonic()
         self._log_action("set_temp", "start", control_seq_id=control_seq_id, extra=action_ctx)
@@ -1966,6 +2029,7 @@ class RheemEziSETApi:
         entity_id: str | None = None,
     ) -> None:
         """Update bath fill target temp/vol using existing session."""
+        self._raise_if_unreachable("bath fill temperature change")
         try:
             temp = int(round(float(temp)))
         except (TypeError, ValueError):
@@ -2046,6 +2110,11 @@ class RheemEziSETApi:
 
     async def async_set_session_timer(self, number: NumberEntity, session_timer: float) -> None:
         """Set session timer."""
+        try:
+            self._raise_if_unreachable("session timer change")
+        except HomeAssistantError:
+            number.rheem_session_timer = None
+            raise
         if session_timer is None:
             number.rheem_session_timer = None
             raise ConditionErrorMessage(type="invalid_session_timer", message=f"{DOMAIN} - No session timer was set. Ignoring call to set session timer.")
@@ -2077,6 +2146,7 @@ class RheemEziSETApi:
 
     async def _do_set_session_timer(self, *, number: NumberEntity, session_timer: int) -> None:
         """Execute session timer update."""
+        self._raise_if_unreachable("session timer change")
         action_ctx = {"session_timer": session_timer, "entity_id": getattr(number, "entity_id", None)}
         self._log_action("set_session_timer", "start", control_seq_id="set_session_timer", extra=action_ctx)
         try:
@@ -2106,6 +2176,7 @@ class RheemEziSETApi:
     # ---------------------------------------------------------
     async def async_start_bath_fill(self, temp: int, vol: int, *, origin: str | None = None, entity_id: str | None = None) -> None:
         """Start bath fill with requested temp/volume."""
+        self._raise_if_unreachable("bath fill start")
         try:
             temp = int(round(float(temp)))
             vol = int(round(float(vol)))
@@ -2206,6 +2277,7 @@ class RheemEziSETApi:
             raise HomeAssistantError(
                 f"{DOMAIN} - Device lockout suspected; backing off until {self._lockout_until_monotonic}"
             )
+        self._raise_if_unreachable("bath fill start")
 
         try:
             temp = int(round(float(temp)))
