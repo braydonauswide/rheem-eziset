@@ -86,6 +86,9 @@ class RheemEziSETHealthSensor(RheemEziSETEntity, SensorEntity):
             "endpoint_info": endpoint_health.get("info", True),
             "endpoint_params": endpoint_health.get("params", True),
             "endpoint_version": endpoint_health.get("version", True),
+            "lockout_level": getattr(api, "_lockout_level", 0),
+            "connection_failures": getattr(api, "_connection_failures", 0),
+            "consecutive_poll_failures": getattr(self.coordinator, "consecutive_poll_failures", 0),
         }
         
         if lockout_until:

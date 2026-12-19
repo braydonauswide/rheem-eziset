@@ -16,6 +16,8 @@ from .const import DOMAIN, LOGGER
 class RheemEziSETDataUpdateCoordinator(DataUpdateCoordinator):
     """Class to manage fetching data from the API."""
 
+    FAILURES_BEFORE_UNAVAILABLE = 2
+
     def __init__(
         self,
         hass: HomeAssistant,
@@ -31,6 +33,8 @@ class RheemEziSETDataUpdateCoordinator(DataUpdateCoordinator):
         # success/failure (see _async_update_data). binary_sensor.rheem_connectivity_problem
         # reads this; it must reflect the latest poll result, not an entity-side side effect.
         self.problem_flag: bool = False
+        # Consecutive failed polls; entities go unavailable only at FAILURES_BEFORE_UNAVAILABLE.
+        self.consecutive_poll_failures: int = 0
         self.api.set_post_write_callback(self._post_write_refresh)
 
         super().__init__(
@@ -46,15 +50,30 @@ class RheemEziSETDataUpdateCoordinator(DataUpdateCoordinator):
         try:
             result = await self.api.async_get_data()
         except Exception as exception:
-            # Device unreachable / poll failed: surface it immediately. Flag the
-            # connectivity problem and fail the update so all entities go
-            # unavailable within ~1 poll interval instead of showing the last
-            # known values as if they were live.
+            self.consecutive_poll_failures += 1
+            if (
+                self.consecutive_poll_failures < self.FAILURES_BEFORE_UNAVAILABLE
+                and self.data is not None
+            ):
+                # A single missed poll is noise (the device misses ~1 poll an hour):
+                # keep the last data and stay available for one more poll.
+                LOGGER.debug(
+                    "%s - Poll failed (%s/%s), keeping last data: %s",
+                    DOMAIN,
+                    self.consecutive_poll_failures,
+                    self.FAILURES_BEFORE_UNAVAILABLE,
+                    exception,
+                )
+                return self.data
+            # Device unreachable / repeated poll failure: flag the connectivity
+            # problem and fail the update so all entities go unavailable instead
+            # of showing the last known values as if they were live.
             self.problem_flag = True
             raise UpdateFailed(str(exception)) from exception
         # Success: the device responded, so clear the connectivity-problem flag.
         # The connectivity_problem binary sensor turns off and entities recover
         # with fresh values on this scheduled poll — no manual reload required.
+        self.consecutive_poll_failures = 0
         self.problem_flag = False
         LOGGER.debug("%s - Fetched data: %s", DOMAIN, result)
         return result

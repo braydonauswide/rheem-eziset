@@ -84,6 +84,8 @@ class RheemEziSETApi:
     REQUEST_TIMEOUT = ClientTimeout(total=25.0)
     LOCKOUT_CONSEC_FAILURES = 3
     COOLDOWN_SCHEDULE_S = [10, 30, 60, 180]
+    # Upper bound for a lockout re-armed by a failed post-lockout health check (2.0.10).
+    HEALTH_CHECK_MAX_LOCKOUT_S = 60
     # Upper bound a queued control change may sit unexecuted before it is
     # auto-reset to idle. Without a bound a permanently-blocked op (e.g. a
     # bathfill_cancel the controller never accepts) stays in _pending_writes
@@ -1042,6 +1044,38 @@ class RheemEziSETApi:
         self._lockout_until_monotonic = None
         self._health_check_pending = False
 
+    @staticmethod
+    def _is_connection_error(err: BaseException | None) -> bool:
+        """Return True if err (or anything in its cause/context chain) means 'host unreachable'.
+
+        ClientConnectorError and other OSError subclasses (connection refused, no route to
+        host, network unreachable) mean the device is OFF the network, not wedged under load.
+        TimeoutError is an OSError subclass on Python 3.11+, so it is excluded explicitly:
+        a timeout may be a device that is alive but overloaded, which keeps the lockout path.
+        """
+        seen: set[int] = set()
+        cur = err
+        while cur is not None and id(cur) not in seen:
+            seen.add(id(cur))
+            if isinstance(cur, (asyncio.TimeoutError, TimeoutError)):
+                return False
+            if isinstance(cur, (ClientConnectorError, OSError)):
+                return True
+            cur = cur.__cause__ or cur.__context__
+        return False
+
+    def _apply_connection_backoff(self) -> float:
+        """Apply the short connection backoff (5/10/20 s) used for network-level failures."""
+        now = time.monotonic()
+        if self._connection_backoff_until and self._connection_backoff_until > now:
+            # _throttled_get_json already applied it for this failure; do not double count.
+            return self._connection_backoff_until - now
+        self._connection_failures += 1
+        conn_backoff = min(20.0, 5.0 * (2 ** min(self._connection_failures - 1, 2)))
+        self._connection_backoff_until = now + conn_backoff
+        self._next_request_at = max(self._next_request_at, self._connection_backoff_until)
+        return conn_backoff
+
     async def _health_check_after_lockout(self) -> bool:
         """Perform health check probe after lockout expires. Returns True if device is responsive."""
         try:
@@ -1055,11 +1089,29 @@ class RheemEziSETApi:
             LOGGER.warning("%s - Health check failed; device returned invalid response", DOMAIN)
             return False
         except Exception as err:
+            if self._is_connection_error(err):
+                # Device is unreachable (off Wi-Fi), not wedged: do NOT escalate the lockout
+                # level. Use the short connection backoff and probe again after it, so the
+                # entities come back within ~5-20 s of the device rejoining the network.
+                backoff = self._apply_connection_backoff()
+                self._health_check_pending = True
+                LOGGER.warning(
+                    "%s - Health check failed (device unreachable): %s; connection backoff %.1fs, lockout level unchanged (%s)",
+                    DOMAIN,
+                    err,
+                    backoff,
+                    self._lockout_level,
+                )
+                return False
             LOGGER.warning("%s - Health check failed: %s; extending lockout", DOMAIN, err)
-            # Extend lockout by one level if health check fails
+            # Extend lockout by one level if health check fails (device-side error: timeout,
+            # HTTP 5xx, malformed JSON). Capped so a recovered device is re-probed within 60 s.
             if self._lockout_level < len(self.COOLDOWN_SCHEDULE_S) - 1:
                 self._lockout_level += 1
-            cooldown = self.COOLDOWN_SCHEDULE_S[min(self._lockout_level, len(self.COOLDOWN_SCHEDULE_S) - 1)]
+            cooldown = min(
+                self.COOLDOWN_SCHEDULE_S[min(self._lockout_level, len(self.COOLDOWN_SCHEDULE_S) - 1)],
+                self.HEALTH_CHECK_MAX_LOCKOUT_S,
+            )
             self._lockout_until_monotonic = time.monotonic() + cooldown
             self._health_check_pending = True
             return False
@@ -1078,10 +1130,16 @@ class RheemEziSETApi:
         if self._health_check_pending and (not self._lockout_until_monotonic or now >= self._lockout_until_monotonic):
             health_ok = await self._health_check_after_lockout()
             if not health_ok:
+                after = time.monotonic()
                 # Health check failed, lockout was extended
-                if self._lockout_until_monotonic and now < self._lockout_until_monotonic:
+                if self._lockout_until_monotonic and after < self._lockout_until_monotonic:
                     raise HomeAssistantError(
                         f"{DOMAIN} - Device lockout suspected; backing off until {self._lockout_until_monotonic}"
+                    )
+                # Device unreachable: skip the full poll; the next poll re-runs the cheap probe.
+                if self._health_check_pending and self._connection_backoff_until and after < self._connection_backoff_until:
+                    raise HomeAssistantError(
+                        f"{DOMAIN} - Device unreachable; connection backoff until {self._connection_backoff_until}"
                     )
 
         # Restore session ID from storage if we don't have it in memory (e.g., after restart)
