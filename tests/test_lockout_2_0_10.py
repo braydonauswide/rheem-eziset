@@ -72,12 +72,14 @@ def test_connection_backoff_not_double_counted_when_already_applied():
 
 
 @pytest.mark.parametrize("start_level", [0, 1, 2, 3])
-def test_timeout_still_escalates_but_never_beyond_60s(start_level):
+def test_device_error_still_escalates_but_never_beyond_60s(start_level):
+    # 2.0.11: a timed-out probe no longer escalates (see test_lockout_2_0_11); a device-side
+    # error (HTTP 5xx) still does, capped at HEALTH_CHECK_MAX_LOCKOUT_S.
     api = _api()
     _arm_lockout(api, start_level)
 
     async def boom(*a, **k):
-        raise _wrapped(asyncio.TimeoutError())
+        raise HomeAssistantError("rheem_eziset - HTTP 500 for getInfo.cgi")
 
     api._enqueue_request = boom
     before = time.monotonic()

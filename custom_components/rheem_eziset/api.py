@@ -86,6 +86,11 @@ class RheemEziSETApi:
     COOLDOWN_SCHEDULE_S = [10, 30, 60, 180]
     # Upper bound for a lockout re-armed by a failed post-lockout health check (2.0.10).
     HEALTH_CHECK_MAX_LOCKOUT_S = 60
+    # Consecutive request timeouts (no successful response in between) after which the
+    # device is treated as unreachable (off Wi-Fi) rather than overloaded (2.0.11): the
+    # short connection backoff applies and the lockout is not escalated. A single timeout
+    # may still be an alive-but-overloaded device, so it keeps the lockout path.
+    CONSECUTIVE_TIMEOUTS_UNREACHABLE = 2
     # Upper bound a queued control change may sit unexecuted before it is
     # auto-reset to idle. Without a bound a permanently-blocked op (e.g. a
     # bathfill_cancel the controller never accepts) stays in _pending_writes
@@ -173,6 +178,7 @@ class RheemEziSETApi:
         self._control_cooldown_until: float = 0.0
         self._connection_failures: int = 0
         self._connection_backoff_until: float = 0.0
+        self._consecutive_timeouts: int = 0  # reset on any successful response (2.0.11)
         self._config_entry: ConfigEntry | None = None  # Store for session persistence
         self._init_debug_log()
 
@@ -904,8 +910,16 @@ class RheemEziSETApi:
 
                 # Distinguish connection errors from device errors
                 is_connection_error = isinstance(err, ClientConnectorError)
-                
-                if is_connection_error:
+                is_timeout = isinstance(err, asyncio.TimeoutError)
+                if is_timeout:
+                    self._consecutive_timeouts += 1
+                # Repeated timeouts with no success in between (or a timed-out post-lockout
+                # health probe) mean the device is off the network, not overloaded (2.0.11).
+                timeout_unreachable = is_timeout and (
+                    self._consecutive_timeouts >= self.CONSECUTIVE_TIMEOUTS_UNREACHABLE or op_id == "health-check"
+                )
+
+                if is_connection_error or timeout_unreachable:
                     # Connection errors (network issues) use shorter backoff to recover faster
                     # Don't count connection errors toward device lockout
                     self._connection_failures += 1
@@ -914,7 +928,14 @@ class RheemEziSETApi:
                     jitter_conn = random.uniform(0.0, min(1.0, conn_backoff * 0.1))
                     self._connection_backoff_until = time.monotonic() + conn_backoff + jitter_conn
                     self._next_request_at = max(self._next_request_at, self._connection_backoff_until)
-                    LOGGER.warning("%s - Connection error (network issue); backing off for %.1fs", DOMAIN, conn_backoff)
+                    LOGGER.warning(
+                        "%s - %s; backing off for %.1fs",
+                        DOMAIN,
+                        f"{self._consecutive_timeouts} consecutive timeouts (device unreachable)"
+                        if timeout_unreachable
+                        else "Connection error (network issue)",
+                        conn_backoff,
+                    )
                     # Don't record failure for connection errors (avoid false lockouts from network issues)
                 else:
                     # Device errors: record failure and apply device-specific backoff
@@ -1009,6 +1030,7 @@ class RheemEziSETApi:
             )
             # endregion
             # Reset connection failure counter on successful request
+            self._consecutive_timeouts = 0
             if self._connection_failures > 0:
                 self._connection_failures = 0
                 self._connection_backoff_until = 0.0
@@ -1064,6 +1086,18 @@ class RheemEziSETApi:
             cur = cur.__cause__ or cur.__context__
         return False
 
+    @staticmethod
+    def _is_timeout_error(err: BaseException | None) -> bool:
+        """Return True if err (or anything in its cause/context chain) is a request timeout."""
+        seen: set[int] = set()
+        cur = err
+        while cur is not None and id(cur) not in seen:
+            seen.add(id(cur))
+            if isinstance(cur, (asyncio.TimeoutError, TimeoutError)):
+                return True
+            cur = cur.__cause__ or cur.__context__
+        return False
+
     def _apply_connection_backoff(self) -> float:
         """Apply the short connection backoff (5/10/20 s) used for network-level failures."""
         now = time.monotonic()
@@ -1089,9 +1123,10 @@ class RheemEziSETApi:
             LOGGER.warning("%s - Health check failed; device returned invalid response", DOMAIN)
             return False
         except Exception as err:
-            if self._is_connection_error(err):
+            if self._is_connection_error(err) or self._is_timeout_error(err):
                 # Device is unreachable (off Wi-Fi), not wedged: do NOT escalate the lockout
-                # level. Use the short connection backoff and probe again after it, so the
+                # level. A timed-out probe is treated the same way (2.0.11). Use the short
+                # connection backoff and probe again after it, so the
                 # entities come back within ~5-20 s of the device rejoining the network.
                 backoff = self._apply_connection_backoff()
                 self._health_check_pending = True
@@ -1104,8 +1139,9 @@ class RheemEziSETApi:
                 )
                 return False
             LOGGER.warning("%s - Health check failed: %s; extending lockout", DOMAIN, err)
-            # Extend lockout by one level if health check fails (device-side error: timeout,
-            # HTTP 5xx, malformed JSON). Capped so a recovered device is re-probed within 60 s.
+            # Extend lockout by one level if health check fails (device-side error:
+            # HTTP 5xx, malformed JSON; timeouts take the unreachable branch above).
+            # Capped so a recovered device is re-probed within 60 s.
             if self._lockout_level < len(self.COOLDOWN_SCHEDULE_S) - 1:
                 self._lockout_level += 1
             cooldown = min(
